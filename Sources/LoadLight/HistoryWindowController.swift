@@ -2,7 +2,7 @@ import AppKit
 
 // MARK: - Chart
 
-/// Draws the recorded CPU and GPU load as two lines over `historyDuration`.
+/// Draws CPU/GPU load (left axis, 0–100%) and download rate (right axis).
 final class HistoryChartView: NSView {
 
     var samples: [LoadSample] = [] { didSet { needsDisplay = true } }
@@ -25,7 +25,7 @@ final class HistoryChartView: NSView {
         layer?.cornerRadius = 10
         layer?.masksToBounds = true
         updateLayerColors()
-        setAccessibilityLabel("CPU and GPU load history")
+        setAccessibilityLabel("CPU, GPU and download speed history")
     }
 
     required init?(coder: NSCoder) {
@@ -56,20 +56,43 @@ final class HistoryChartView: NSView {
         }
 
         let now = Date()
+        let netScale = netScaleMax(now: now)
+        drawNetAxis(in: plot, scale: netScale)
+
         ctx.saveGState()
         ctx.clip(to: plot)
-        drawSeries(samples, value: { $0.cpu * 100 }, color: .systemGreen, now: now, plot: plot)
-        drawSeries(samples, value: { Double($0.gpu) }, color: .systemRed, now: now, plot: plot)
+        drawSeries(samples, value: { $0.netDown }, scaleMax: netScale,
+                   color: .systemBlue, width: 1.4, now: now, plot: plot)
+        drawSeries(samples, value: { $0.cpu * 100 }, scaleMax: 100,
+                   color: .systemGreen, now: now, plot: plot)
+        drawSeries(samples, value: { Double($0.gpu) }, scaleMax: 100,
+                   color: .systemRed, now: now, plot: plot)
         ctx.restoreGState()
 
         drawLimits(in: plot)
-        drawEndpointDots(now: now, plot: plot)
+        drawEndpointDots(now: now, netScale: netScale, plot: plot)
     }
 
     private var plotRect: CGRect {
         CGRect(x: 40, y: 10,
-               width: max(20, bounds.width - 40 - 14),
+               width: max(20, bounds.width - 40 - 58),
                height: max(20, bounds.height - 10 - 26))
+    }
+
+    /// Ceiling for the download-rate axis: a 1/2/5 × 10^n value covering the
+    /// visible peak, never below 1 KB/s so the axis is not degenerate.
+    private func netScaleMax(now: Date) -> Double {
+        let cutoff = now.addingTimeInterval(-windowDuration - 60)
+        let peak = samples.filter { $0.time >= cutoff }.map(\.netDown).max() ?? 0
+        return Self.niceCeiling(max(peak, 1024))
+    }
+
+    private static func niceCeiling(_ value: Double) -> Double {
+        guard value > 0 else { return 1 }
+        let exponent = pow(10, floor(log10(value)))
+        let fraction = value / exponent
+        let nice: Double = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10
+        return nice * exponent
     }
 
     /// Minute-aligned x-axis labels for the current window, e.g. -5m … -1m, now.
@@ -135,18 +158,21 @@ final class HistoryChartView: NSView {
 
     private func drawSeries(_ samples: [LoadSample],
                             value: (LoadSample) -> Double,
+                            scaleMax: Double,
                             color: NSColor,
+                            width: CGFloat = 1.6,
                             now: Date,
                             plot: CGRect) {
         let t0 = now.addingTimeInterval(-windowDuration)
         let path = NSBezierPath()
-        path.lineWidth = 1.6
+        path.lineWidth = width
         path.lineJoinStyle = .round
         path.lineCapStyle = .round
 
         var previous: LoadSample?
         for sample in samples where sample.time >= t0.addingTimeInterval(-60) {
-            let point = self.point(time: sample.time, value: value(sample), plot: plot, t0: t0, now: now)
+            let point = self.point(time: sample.time, value: value(sample),
+                                   scaleMax: scaleMax, plot: plot, t0: t0, now: now)
             if let previous, sample.time.timeIntervalSince(previous.time) <= gapLimit {
                 path.line(to: point)
             } else {
@@ -156,6 +182,16 @@ final class HistoryChartView: NSView {
         }
         color.setStroke()
         path.stroke()
+    }
+
+    /// Right-hand axis for the download rate, drawn outside the plot.
+    private func drawNetAxis(in plot: CGRect, scale: Double) {
+        for value in [0, scale / 2, scale] {
+            let y = plot.maxY - plot.height * CGFloat(value / scale)
+            drawLeftAligned(ByteRate.string(value),
+                            at: CGPoint(x: plot.maxX + 6, y: y - 5),
+                            color: .tertiaryLabelColor)
+        }
     }
 
     private func drawLimits(in plot: CGRect) {
@@ -181,26 +217,29 @@ final class HistoryChartView: NSView {
         }
     }
 
-    private func drawEndpointDots(now: Date, plot: CGRect) {
+    private func drawEndpointDots(now: Date, netScale: Double, plot: CGRect) {
         let t0 = now.addingTimeInterval(-windowDuration)
         guard let last = samples.last else { return }
-        let dots: [(Double, NSColor)] = [
-            (last.cpu * 100, .systemGreen),
-            (Double(last.gpu), .systemRed)
+        let dots: [(Double, Double, NSColor)] = [
+            (last.netDown, netScale, .systemBlue),
+            (last.cpu * 100, 100, .systemGreen),
+            (Double(last.gpu), 100, .systemRed)
         ]
-        for (value, color) in dots {
-            let p = point(time: last.time, value: value, plot: plot, t0: t0, now: now)
+        for (value, scale, color) in dots {
+            let p = point(time: last.time, value: value, scaleMax: scale, plot: plot, t0: t0, now: now)
             let r: CGFloat = 2.5
             color.setFill()
             NSBezierPath(ovalIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)).fill()
         }
     }
 
-    private func point(time: Date, value: Double, plot: CGRect, t0: Date, now: Date) -> CGPoint {
+    private func point(time: Date, value: Double, scaleMax: Double,
+                       plot: CGRect, t0: Date, now: Date) -> CGPoint {
         let span = now.timeIntervalSince(t0)
         let fraction = span > 0 ? time.timeIntervalSince(t0) / span : 0
         let x = plot.minX + plot.width * CGFloat(min(max(fraction, 0), 1.2))
-        let y = plot.maxY - plot.height * CGFloat(min(max(value, 0), 100)) / 100
+        let clamped = min(max(value, 0), scaleMax)
+        let y = plot.maxY - plot.height * CGFloat(clamped / scaleMax)
         return CGPoint(x: x, y: y)
     }
 
@@ -330,10 +369,11 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
         chart.samples = samples
         let latest = samples.last
         updateLegend(cpu: latest?.cpu ?? monitor.cpuUsage,
-                     gpu: latest?.gpu ?? monitor.gpuUsage)
+                     gpu: latest?.gpu ?? monitor.gpuUsage,
+                     net: latest?.netDown ?? monitor.downloadBytesPerSecond)
     }
 
-    private func updateLegend(cpu: Double, gpu: Int) {
+    private func updateLegend(cpu: Double, gpu: Int, net: Double) {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let text = NSMutableAttributedString()
         text.append(NSAttributedString(string: "● ", attributes: [
@@ -344,7 +384,12 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
         text.append(NSAttributedString(string: "● ", attributes: [
             .font: font, .foregroundColor: NSColor.systemRed
         ]))
-        text.append(NSAttributedString(string: String(format: "GPU %3d%%", gpu),
+        text.append(NSAttributedString(string: String(format: "GPU %3d%%   ", gpu),
+                                       attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+        text.append(NSAttributedString(string: "● ", attributes: [
+            .font: font, .foregroundColor: NSColor.systemBlue
+        ]))
+        text.append(NSAttributedString(string: "NET \(ByteRate.string(net))",
                                        attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
         legend.attributedStringValue = text
     }

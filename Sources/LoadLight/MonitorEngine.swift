@@ -5,8 +5,26 @@ import IOKit
 /// One raw reading, kept for the history chart.
 struct LoadSample {
     let time: Date
-    let cpu: Double   // 0.0–1.0
-    let gpu: Int      // 0–100
+    let cpu: Double        // 0.0–1.0
+    let gpu: Int           // 0–100
+    let netDown: Double    // bytes per second
+}
+
+/// Formats a byte rate for the tooltip, menu and chart axis.
+enum ByteRate {
+    private static let units = ["B/s", "KB/s", "MB/s", "GB/s"]
+
+    static func string(_ bytesPerSecond: Double) -> String {
+        var value = max(0, bytesPerSecond)
+        var unit = 0
+        while value >= 1024, unit < units.count - 1 {
+            value /= 1024
+            unit += 1
+        }
+        if unit == 0 { return String(format: "%.0f %@", value.rounded(), units[unit]) }
+        if value < 10 { return String(format: "%.1f %@", value, units[unit]) }
+        return String(format: "%.0f %@", value, units[unit])
+    }
 }
 
 /// Polls CPU/GPU every 1.0 s with asymmetric debounce:
@@ -21,11 +39,13 @@ final class MonitorEngine {
     enum Light { case green, red }
 
     /// Fires on every tick with current light + raw readings.
-    var onUpdate: ((Light, Double, Int) -> Void)?
+    var onUpdate: ((Light, Double, Int, Double) -> Void)?
 
     @Published private(set) var currentLight: Light = .green
     @Published private(set) var cpuUsage: Double = 0
     @Published private(set) var gpuUsage: Int = 0
+    /// Latest download rate in bytes per second.
+    @Published private(set) var downloadBytesPerSecond: Double = 0
 
     /// Rolling history of raw readings (5 minutes). Main thread only.
     private(set) var samples: [LoadSample] = []
@@ -40,6 +60,9 @@ final class MonitorEngine {
 
     private var prevCPU: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var gpuService: io_service_t = 0
+
+    private var previousNetCounters: [String: UInt64] = [:]
+    private var previousNetTime: CFTimeInterval?
 
     // MARK: - Init
 
@@ -81,6 +104,7 @@ final class MonitorEngine {
     private func tick() {
         let cpu = sampleCPU()
         let gpu = sampleGPU()
+        let net = sampleDownloadRate()
         let busy = (cpu >= cpuThreshold) || (gpu >= gpuThreshold)
 
         let next: Light
@@ -101,20 +125,82 @@ final class MonitorEngine {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.cpuUsage = cpu; self.gpuUsage = gpu; self.currentLight = next
-            self.record(cpu: cpu, gpu: gpu)
-            self.onUpdate?(next, cpu, gpu)
+            self.downloadBytesPerSecond = net
+            self.record(cpu: cpu, gpu: gpu, net: net)
+            self.onUpdate?(next, cpu, gpu, net)
         }
     }
 
     /// Appends one reading and drops anything older than `historyDuration`.
     /// Called on the main queue, so `samples` can be read without locking.
-    private func record(cpu: Double, gpu: Int) {
+    private func record(cpu: Double, gpu: Int, net: Double) {
         let now = Date()
-        samples.append(LoadSample(time: now, cpu: cpu, gpu: gpu))
+        samples.append(LoadSample(time: now, cpu: cpu, gpu: gpu, netDown: net))
         let cutoff = now.addingTimeInterval(-Self.historyDuration)
         if let firstFresh = samples.firstIndex(where: { $0.time >= cutoff }), firstFresh > 0 {
             samples.removeFirst(firstFresh)
         }
+    }
+
+    // MARK: - Network (downlink)
+
+    /// Receive rate in bytes per second, from per-interface byte counters.
+    /// Only physical interfaces are counted (en*, pdp_ip*) so VPN/utun traffic
+    /// is not double counted. Some drivers expose 32-bit counters, so each
+    /// delta is computed modulo 2^32 and implausible jumps (interface reset)
+    /// are dropped instead of showing a 4 GB spike.
+    private func sampleDownloadRate() -> Double {
+        let now = ProcessInfo.processInfo.systemUptime
+        let counters = Self.receivedBytesByInterface()
+        defer {
+            previousNetCounters = counters
+            previousNetTime = now
+        }
+        guard let last = previousNetTime else { return 0 }
+        let elapsed = now - last
+        guard elapsed > 0.1 else { return 0 }
+
+        var received: UInt64 = 0
+        for (name, bytes) in counters {
+            guard let previous = previousNetCounters[name] else { continue }
+            let delta = bytes >= previous
+                ? bytes - previous
+                : (bytes &+ 0x1_0000_0000) &- previous
+            if delta < 2_000_000_000 { received &+= delta }
+        }
+        return Double(received) / elapsed
+    }
+
+    /// Bytes received since boot for each physical interface.
+    private static func receivedBytesByInterface() -> [String: UInt64] {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var length = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &length, nil, 0) == 0, length > 0 else { return [:] }
+        var buffer = [UInt8](repeating: 0, count: length)
+        guard sysctl(&mib, u_int(mib.count), &buffer, &length, nil, 0) == 0 else { return [:] }
+
+        var counters: [String: UInt64] = [:]
+        var offset = 0
+        buffer.withUnsafeBytes { raw in
+            while offset + MemoryLayout<if_msghdr2>.size <= length {
+                let header = raw.baseAddress!.advanced(by: offset)
+                    .assumingMemoryBound(to: if_msghdr2.self).pointee
+                if Int32(header.ifm_type) == RTM_IFINFO2,
+                   let name = interfaceName(header.ifm_index),
+                   name.hasPrefix("en") || name.hasPrefix("pdp_ip") {
+                    counters[name] = header.ifm_data.ifi_ibytes
+                }
+                guard header.ifm_msglen > 0 else { break }
+                offset += Int(header.ifm_msglen)
+            }
+        }
+        return counters
+    }
+
+    private static func interfaceName(_ index: UInt16) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+        guard if_indextoname(UInt32(index), &buffer) != nil else { return nil }
+        return String(cString: buffer)
     }
 
     // MARK: - CPU

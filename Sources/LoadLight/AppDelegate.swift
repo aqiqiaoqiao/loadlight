@@ -5,6 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var cpuItem: NSMenuItem!
     private var gpuItem: NSMenuItem!
+    private var netItem: NSMenuItem!
     private var stateItem: NSMenuItem!
 
     private let monitor = MonitorEngine(cpuThreshold: 0.75, gpuThreshold: 75, debounceCount: 3)
@@ -29,9 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupBar()
-        monitor.onUpdate = { [weak self] light, cpu, gpu in
+        monitor.onUpdate = { [weak self] light, cpu, gpu, net in
             DispatchQueue.main.async {
-                self?.update(light == .red, cpu: cpu, gpu: gpu)
+                self?.update(light == .red, cpu: cpu, gpu: gpu, net: net)
             }
         }
         monitor.start()
@@ -54,6 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(cpuItem)
         gpuItem = NSMenuItem(title: "GPU: --%", action: nil, keyEquivalent: "")
         menu.addItem(gpuItem)
+        netItem = NSMenuItem(title: "Net ↓: --", action: nil, keyEquivalent: "")
+        menu.addItem(netItem)
         menu.addItem(.separator())
         let historyItem = NSMenuItem(title: "History…", action: #selector(showHistory), keyEquivalent: "")
         historyItem.target = self
@@ -71,7 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - State
 
-    private func update(_ busy: Bool, cpu: Double, gpu: Int) {
+    private func update(_ busy: Bool, cpu: Double, gpu: Int, net: Double) {
         if busy != isRed {
             isRed = busy
             if busy {
@@ -90,12 +93,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let pct = Int(cpu * 100)
+        let speed = ByteRate.string(net)
         statusItem.button?.toolTip = busy
-            ? String(format: "High Load — CPU %d%%  GPU %d%%", pct, gpu)
-            : String(format: "Idle — CPU %d%%  GPU %d%%", pct, gpu)
+            ? "High Load — CPU \(pct)%  GPU \(gpu)%  ↓ \(speed)"
+            : "Idle — CPU \(pct)%  GPU \(gpu)%  ↓ \(speed)"
         stateItem?.title = busy ? "State: 🔴 Busy" : "State: 🟢 Idle"
         cpuItem?.title = "CPU: \(pct)%"
         gpuItem?.title = "GPU: \(gpu)%"
+        netItem?.title = "Net ↓: \(speed)"
     }
 
     // MARK: - History
