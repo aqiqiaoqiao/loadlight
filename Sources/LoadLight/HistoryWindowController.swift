@@ -2,7 +2,7 @@ import AppKit
 
 // MARK: - Chart
 
-/// Draws the last 30 minutes of CPU and GPU load as two lines.
+/// Draws the recorded CPU and GPU load as two lines over `historyDuration`.
 final class HistoryChartView: NSView {
 
     var samples: [LoadSample] = [] { didSet { needsDisplay = true } }
@@ -25,7 +25,7 @@ final class HistoryChartView: NSView {
         layer?.cornerRadius = 10
         layer?.masksToBounds = true
         updateLayerColors()
-        setAccessibilityLabel("CPU and GPU load over the last 30 minutes")
+        setAccessibilityLabel("CPU and GPU load history")
     }
 
     required init?(coder: NSCoder) {
@@ -72,6 +72,26 @@ final class HistoryChartView: NSView {
                height: max(20, bounds.height - 10 - 26))
     }
 
+    /// Minute-aligned x-axis labels for the current window, e.g. -5m … -1m, now.
+    private var timeTicks: [String] {
+        let minutes = max(1, Int(windowDuration / 60))
+        let step: Int
+        switch minutes {
+        case ...6:  step = 1
+        case ...15: step = 5
+        case ...45: step = 10
+        default:    step = 15
+        }
+        var labels: [String] = []
+        var remaining = minutes
+        while remaining > 0 {
+            labels.append("-\(remaining)m")
+            remaining -= step
+        }
+        labels.append("now")
+        return labels
+    }
+
     private func drawAxes(in plot: CGRect) {
         let grid = NSColor.separatorColor.withAlphaComponent(0.55)
         let rule = NSBezierPath()
@@ -86,15 +106,15 @@ final class HistoryChartView: NSView {
                              color: .tertiaryLabelColor)
         }
 
-        // Vertical time ticks every 10 minutes: -30m, -20m, -10m, now
-        let labels = ["-30m", "-20m", "-10m", "now"]
+        // Vertical time ticks: -5m, -4m, … , now for the 5-minute window.
+        let labels = timeTicks
         for (i, label) in labels.enumerated() {
             let x = plot.minX + plot.width * CGFloat(i) / CGFloat(labels.count - 1)
             grid.setStroke()
             NSBezierPath.strokeLine(from: CGPoint(x: x, y: plot.minY),
                                     to: CGPoint(x: x, y: plot.maxY))
             if i == labels.count - 1 {
-                drawRightAligned(label, at: CGPoint(x: plot.maxX + 12, y: plot.maxY + 5),
+                drawRightAligned(label, at: CGPoint(x: plot.maxX + 2, y: plot.maxY + 5),
                                  color: .tertiaryLabelColor)
             } else if i == 0 {
                 drawLeftAligned(label, at: CGPoint(x: plot.minX, y: plot.maxY + 5),
@@ -213,7 +233,7 @@ final class HistoryChartView: NSView {
 
 // MARK: - Window
 
-/// A small resizable window showing the last 30 minutes of load.
+/// A small resizable window showing the recent load history.
 final class HistoryWindowController: NSWindowController, NSWindowDelegate {
 
     private let monitor: MonitorEngine
@@ -227,7 +247,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = "LoadLight History"
-        window.subtitle = "last 30 minutes"
+        window.subtitle = "last \(Int(MonitorEngine.historyDuration / 60)) minutes"
         window.minSize = NSSize(width: 440, height: 260)
         window.isReleasedWhenClosed = false
         window.center()

@@ -27,9 +27,9 @@ final class MonitorEngine {
     @Published private(set) var cpuUsage: Double = 0
     @Published private(set) var gpuUsage: Int = 0
 
-    /// Rolling 30-minute history of raw readings. Main thread only.
+    /// Rolling history of raw readings (5 minutes). Main thread only.
     private(set) var samples: [LoadSample] = []
-    static let historyDuration: TimeInterval = 30 * 60
+    static let historyDuration: TimeInterval = 5 * 60
 
     private var timer: DispatchSourceTimer?
     private var idleStreak = 0
