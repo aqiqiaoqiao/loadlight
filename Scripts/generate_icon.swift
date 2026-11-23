@@ -1,14 +1,16 @@
 #!/usr/bin/env swift
 import AppKit
 
-// ── Inline the LightRenderer & LightColor (standalone) ──────────
+// Renders the red "high load" lamp from Sources/LoadLight/LightView.swift as the
+// app icon and packs it into Resources/AppIcon.icns.
+//
+//   swift Scripts/generate_icon.swift
+//
+// Keep the drawing code below roughly in sync with LightView.swift: this script
+// has to compile standalone (no module import), so the renderer is duplicated.
 
 struct LightColor {
-    let base: NSColor, bright: NSColor, dark: NSColor
-    static let green = LightColor(
-        base:   NSColor(red: 0.00, green: 0.86, blue: 0.22, alpha: 1),
-        bright: NSColor(red: 0.35, green: 1.00, blue: 0.55, alpha: 1),
-        dark:   NSColor(red: 0.00, green: 0.38, blue: 0.08, alpha: 1))
+    let base, bright, dark: NSColor
     static let red = LightColor(
         base:   NSColor(red: 0.94, green: 0.14, blue: 0.04, alpha: 1),
         bright: NSColor(red: 1.00, green: 0.48, blue: 0.28, alpha: 1),
@@ -17,162 +19,132 @@ struct LightColor {
 
 enum LED {
     static func rgba(_ color: NSColor, _ alpha: CGFloat) -> [CGFloat] {
-        guard let rgb = color.usingColorSpace(.sRGB) else { return [0,0,0,alpha] }
-        return [rgb.redComponent, rgb.greenComponent, rgb.blueComponent, alpha]
-    }
-    static func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) -> [CGFloat] { [r,g,b,a] }
-    static func rect(center: CGPoint, radius: CGFloat) -> CGRect {
-        CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        let c = color.usingColorSpace(.sRGB) ?? .black
+        return [c.redComponent, c.greenComponent, c.blueComponent, alpha]
     }
 
-    static func draw(in ctx: CGContext, center: CGPoint, radius: CGFloat, bezelW: CGFloat, on: Bool, color: LightColor) {
-        // Glow
-        if on {
-            let layers: [(CGFloat, CGFloat)] = [(radius + bezelW + radius * 0.05, 0.10), (radius + bezelW * 0.6, 0.18)]
-            for (r, a) in layers {
-                ctx.addEllipse(in: rect(center: center, radius: r))
-                ctx.setFillColor(color.base.withAlphaComponent(a).cgColor)
-                ctx.fillPath()
-            }
+    static func rect(_ center: CGPoint, _ radius: CGFloat) -> CGRect {
+        CGRect(x: center.x - radius, y: center.y - radius,
+               width: radius * 2, height: radius * 2)
+    }
+
+    /// `radius` / `bezelW` are in points; the caller scales them to the canvas.
+    static func draw(in ctx: CGContext, center c: CGPoint,
+                     radius: CGFloat, bezelW: CGFloat, color: LightColor) {
+        let bR = radius + bezelW
+
+        // Halo just outside the bezel
+        for (rOuter, alpha) in [(bR + radius * 0.10, 0.10), (bR + radius * 0.04, 0.18)] {
+            ctx.addEllipse(in: rect(c, rOuter))
+            ctx.addEllipse(in: rect(c, bR))
+            ctx.setFillColor(color.base.withAlphaComponent(alpha).cgColor)
+            ctx.fillPath(using: .evenOdd)
         }
 
         // Bezel
-        let outerR = radius + bezelW
-        ctx.addEllipse(in: rect(center: center, radius: outerR))
+        ctx.addEllipse(in: rect(c, bR))
         ctx.setFillColor(CGColor(gray: 0.18, alpha: 1))
         ctx.fillPath()
 
-        // Bezel 3D highlight
+        // Bezel top highlight
         ctx.saveGState()
-        ctx.addEllipse(in: rect(center: center, radius: outerR))
+        ctx.addEllipse(in: rect(c, bR))
         ctx.clip()
-        if let hg = CGGradient(colorSpace: CGColorSpaceCreateDeviceRGB(),
-                               colorComponents: [1,1,1,0.18, 0,0,0,0, 0,0,0,0] as [CGFloat],
-                               locations: [0, 0.35, 1], count: 3) {
-            ctx.drawLinearGradient(hg,
-                start: CGPoint(x: center.x, y: center.y + outerR),
-                end:   CGPoint(x: center.x, y: center.y - outerR), options: [])
+        if let g = CGGradient(colorSpace: CGColorSpaceCreateDeviceRGB(),
+                              colorComponents: [1, 1, 1, 0.18, 0, 0, 0, 0, 0, 0, 0, 0] as [CGFloat],
+                              locations: [0, 0.35, 1], count: 3) {
+            ctx.drawLinearGradient(g,
+                start: CGPoint(x: c.x, y: c.y + bR),
+                end:   CGPoint(x: c.x, y: c.y - bR), options: [])
         }
         ctx.restoreGState()
 
         // Inner bezel ring
-        ctx.addEllipse(in: rect(center: center, radius: radius))
+        ctx.addEllipse(in: rect(c, radius))
         ctx.setStrokeColor(CGColor(gray: 0.28, alpha: 0.6))
         ctx.setLineWidth(bezelW * 0.6)
         ctx.strokePath()
 
         // Light body
-        let hotSpot = CGPoint(x: center.x - radius * 0.18, y: center.y + radius * 0.18)
-        let comps: [CGFloat] = on
-            ? rgba(1,1,1,1) + rgba(1,1,1,1) + rgba(color.bright,1) + rgba(color.base,1) + rgba(color.dark,0.95)
-            : rgba(color.dark,0.55) + rgba(color.dark,0.35) + rgba(color.dark,0.18) + rgba(color.dark,0.08)
-        let locs: [CGFloat] = on ? [0, 0.08, 0.35, 0.72, 1] : [0, 0.25, 0.55, 1]
-
-        if let grad = CGGradient(colorSpace: CGColorSpaceCreateDeviceRGB(),
-                                 colorComponents: comps, locations: locs, count: locs.count) {
+        let comps: [CGFloat] = rgba(.white, 1) + rgba(.white, 0.95)
+            + rgba(color.bright, 1) + rgba(color.base, 0.9) + rgba(color.dark, 0.95)
+        if let g = CGGradient(colorSpace: CGColorSpaceCreateDeviceRGB(),
+                              colorComponents: comps,
+                              locations: [0, 0.08, 0.35, 0.72, 1], count: 5) {
             ctx.saveGState()
-            ctx.addEllipse(in: rect(center: center, radius: radius))
+            ctx.addEllipse(in: rect(c, radius))
             ctx.clip()
-            ctx.drawRadialGradient(grad,
-                startCenter: hotSpot, startRadius: radius * 0.02,
-                endCenter: center, endRadius: radius, options: [])
+            ctx.drawRadialGradient(g,
+                startCenter: CGPoint(x: c.x - radius * 0.18, y: c.y + radius * 0.18),
+                startRadius: 0,
+                endCenter: c, endRadius: radius, options: [])
             ctx.restoreGState()
         }
 
-        // Inner shadow
-        if on {
-            ctx.addEllipse(in: rect(center: center, radius: radius).insetBy(dx: radius * 0.04, dy: radius * 0.04))
-            ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.12))
-            ctx.setLineWidth(radius * 0.08)
-            ctx.strokePath()
-        }
-
-        // Specular dot
-        if on {
-            let dotR = radius * 0.01
-            let dotC = CGPoint(x: center.x - radius * 0.32, y: center.y + radius * 0.38)
-            let comps: [CGFloat] = [1,1,1,0.55, 1,1,1,0]
-            if let grad = CGGradient(colorSpace: CGColorSpaceCreateDeviceRGB(),
-                                     colorComponents: comps, locations: [0,1], count: 2) {
-                ctx.saveGState()
-                ctx.addEllipse(in: rect(center: dotC, radius: dotR))
-                ctx.clip()
-                ctx.drawRadialGradient(grad, startCenter: dotC, startRadius: 0, endCenter: dotC, endRadius: dotR, options: [])
-                ctx.restoreGState()
-            }
-        }
+        // Inner shadow ring
+        ctx.addEllipse(in: rect(c, radius).insetBy(dx: radius * 0.04, dy: radius * 0.04))
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.12))
+        ctx.setLineWidth(radius * 0.08)
+        ctx.strokePath()
     }
 }
 
-// ── Generate icon ───────────────────────────────────────────────
+// MARK: - Render
 
-let sizes = [16, 32, 64, 128, 256, 512, 1024]
-let scriptDir = URL(fileURLWithPath: #file).deletingLastPathComponent()
-let projectDir = scriptDir.deletingLastPathComponent()
-let iconsetDir = projectDir.appendingPathComponent("BusyLight.iconset")
+let projectDir = URL(fileURLWithPath: #file)
+    .deletingLastPathComponent()   // Scripts/
+    .deletingLastPathComponent()   // project root
+let iconsetDir = projectDir.appendingPathComponent(".build/AppIcon.iconset")
+let icnsURL = projectDir.appendingPathComponent("Resources/AppIcon.icns")
+
+// The 10 slots Apple's iconset format expects.
+let entries: [(name: String, px: Int)] = [
+    ("icon_16x16", 16),      ("icon_16x16@2x", 32),
+    ("icon_32x32", 32),      ("icon_32x32@2x", 64),
+    ("icon_128x128", 128),   ("icon_128x128@2x", 256),
+    ("icon_256x256", 256),   ("icon_256x256@2x", 512),
+    ("icon_512x512", 512),   ("icon_512x512@2x", 1024),
+]
 
 try? FileManager.default.removeItem(at: iconsetDir)
 try FileManager.default.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
+try? FileManager.default.createDirectory(at: icnsURL.deletingLastPathComponent(),
+                                         withIntermediateDirectories: true)
 
-for size in sizes {
-    let canvas = CGFloat(size)
-    let img = NSImage(size: NSSize(width: canvas, height: canvas))
+for entry in entries {
+    let side = CGFloat(entry.px)
+    let img = NSImage(size: NSSize(width: side, height: side))
     img.lockFocus()
 
-    // Dark rounded-rect background
-    let bgPath = NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: canvas, height: canvas),
-                              xRadius: canvas * 0.225, yRadius: canvas * 0.225)
-    NSColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1).setFill()
-    bgPath.fill()
-
-    // LED in center
-    let center = CGPoint(x: canvas / 2, y: canvas / 2)
-    let radius = canvas * 0.27
-    let bezelW = radius * 0.13
+    // Dark rounded-square backdrop, macOS Big Sur proportions
+    NSColor(red: 0.075, green: 0.075, blue: 0.095, alpha: 1).setFill()
+    NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: side, height: side),
+                 xRadius: side * 0.225, yRadius: side * 0.225).fill()
 
     if let ctx = NSGraphicsContext.current?.cgContext {
-        LED.draw(in: ctx, center: center, radius: radius, bezelW: bezelW, on: true, color: .green)
+        let radius = side * 0.27
+        LED.draw(in: ctx, center: CGPoint(x: side / 2, y: side / 2),
+                 radius: radius, bezelW: radius * 0.13, color: .red)
     }
 
     img.unlockFocus()
 
-    // Save PNG
-    let name = size == 1024 ? "icon_512x512@2x" : "icon_\(size)x\(size)"
-    let pngURL = iconsetDir.appendingPathComponent("\(name).png")
-    let rep = NSBitmapImageRep(data: img.tiffRepresentation!)!
-    try rep.representation(using: .png, properties: [:])!.write(to: pngURL)
-    print("  \(name).png")
-}
-
-// Also generate @2x sizes
-for size in [16, 32, 64, 128, 256, 512] {
-    let name = "icon_\(size)x\(size)@2x"
-    // Already generated as the next size up, but with the correct name
-    let src = iconsetDir.appendingPathComponent("icon_\(size*2)x\(size*2).png")
-    let dst = iconsetDir.appendingPathComponent("\(name).png")
-    if FileManager.default.fileExists(atPath: src.path) {
-        try FileManager.default.copyItem(at: src, to: dst)
-        print("  \(name).png (copy)")
+    guard let tiff = img.tiffRepresentation,
+          let rep = NSBitmapImageRep(data: tiff),
+          let png = rep.representation(using: .png, properties: [:]) else {
+        fatalError("failed to render \(entry.name)")
     }
+    try png.write(to: iconsetDir.appendingPathComponent("\(entry.name).png"))
+    print("  \(entry.name).png  (\(entry.px)px)")
 }
 
-// Convert to .icns
-let icnsURL = projectDir.appendingPathComponent("dist").appendingPathComponent("BusyLight.app")
-    .appendingPathComponent("Contents").appendingPathComponent("Resources").appendingPathComponent("AppIcon.icns")
-try? FileManager.default.removeItem(at: icnsURL)
-try FileManager.default.createDirectory(at: icnsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+let iconutil = Process()
+iconutil.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+iconutil.arguments = ["-c", "icns", "-o", icnsURL.path, iconsetDir.path]
+try iconutil.run()
+iconutil.waitUntilExit()
 
-let task = Process()
-task.launchPath = "/usr/bin/iconutil"
-task.arguments = ["-c", "icns", "-o", icnsURL.path, iconsetDir.path]
-task.launch()
-task.waitUntilExit()
-
-if task.terminationStatus == 0 {
-    print("\n✅ AppIcon.icns created at \(icnsURL.path)")
-} else {
-    print("\n❌ iconutil failed with exit code \(task.terminationStatus)")
+guard iconutil.terminationStatus == 0 else {
+    fatalError("iconutil failed (exit \(iconutil.terminationStatus))")
 }
-
-// Cleanup
-try? FileManager.default.removeItem(at: iconsetDir)
+print("✅ \(icnsURL.path)")

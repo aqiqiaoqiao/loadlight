@@ -5,14 +5,22 @@
     <key>LSUIElement</key>
     <true/>
     <key>CFBundleName</key>
-    <string>BusyLight</string>
+    <string>LoadLight</string>
+    <key>CFBundleDisplayName</key>
+    <string>LoadLight</string>
+    <key>CFBundleExecutable</key>
+    <string>LoadLight</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
     <key>CFBundleIdentifier</key>
-    <string>com.busylight.app</string>
+    <string>com.loadlight.monitor</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
 </dict>
 </plist>

@@ -2,31 +2,31 @@
 set -e
 cd "$(dirname "$0")"
 
-# ── Build binary ───────────────────────────────────
 echo "🔨 Building..."
 swift build -c release 2>&1
 
-# ── Bundle ─────────────────────────────────────────
-echo "📦 Creating app bundle..."
-rm -rf dist/BusyLight.app
-mkdir -p dist/BusyLight.app/Contents/MacOS
-mkdir -p dist/BusyLight.app/Contents/Resources
-cp .build/release/BusyLight dist/BusyLight.app/Contents/MacOS/
-cp Info.plist dist/BusyLight.app/Contents/
-
-# ── Icon (after bundle dir exists) ─────────────────
-echo "🎨 Generating icon..."
-swift Scripts/generate_icon.swift 2>&1
+echo "📦 Bundling..."
+# Clean previous build completely, then create fresh bundle
+rm -rf dist/LoadLight.app
+mkdir -p dist/LoadLight.app/Contents/MacOS
+mkdir -p dist/LoadLight.app/Contents/Resources
+cp .build/release/LoadLight dist/LoadLight.app/Contents/MacOS/
+cp Info.plist dist/LoadLight.app/Contents/
+if [ -f Resources/AppIcon.icns ]; then
+    cp Resources/AppIcon.icns dist/LoadLight.app/Contents/Resources/
+else
+    echo "⚠️  Resources/AppIcon.icns missing — run: swift Scripts/generate_icon.swift"
+fi
 
 echo ""
-echo "✅  dist/BusyLight.app ready"
-echo "    Launch: open dist/BusyLight.app"
+echo "✅  dist/LoadLight.app ready"
+echo "    open dist/LoadLight.app"
 
-# ── Auto-launch ────────────────────────────────────
 if [ "$1" = "--run" ]; then
     echo "🚀 Launching..."
-    pkill -f "BusyLight.app" 2>/dev/null || true
+    # Kill any existing instance by bundle identifier or process name
+    pkill -f "LoadLight" 2>/dev/null || true
     sleep 1
-    open dist/BusyLight.app
+    open dist/LoadLight.app
     echo "    Check menu bar for 🟢"
 fi

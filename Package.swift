@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "BusyLight",
+    name: "LoadLight",
     platforms: [.macOS(.v13)],
     targets: [
         .executableTarget(
-            name: "BusyLight",
-            path: "Sources/BusyLight",
+            name: "LoadLight",
+            path: "Sources/LoadLight",
             linkerSettings: [
                 .linkedFramework("IOKit")
             ]

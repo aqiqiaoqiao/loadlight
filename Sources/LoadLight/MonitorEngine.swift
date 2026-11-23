@@ -1,0 +1,187 @@
+import Combine
+import Foundation
+import IOKit
+
+/// One raw reading, kept for the history chart.
+struct LoadSample {
+    let time: Date
+    let cpu: Double   // 0.0–1.0
+    let gpu: Int      // 0–100
+}
+
+/// Polls CPU/GPU every 1.0 s with asymmetric debounce:
+///   Green → Red: immediate, on the very next sample
+///   Red → Green: 3 consecutive idle samples (~3 s)
+final class MonitorEngine {
+
+    let cpuThreshold: Double   // 0.0–1.0
+    let gpuThreshold: Int      // 0–100
+    let debounceCount: Int     // consecutive idle samples for red→green
+
+    enum Light { case green, red }
+
+    /// Fires on every tick with current light + raw readings.
+    var onUpdate: ((Light, Double, Int) -> Void)?
+
+    @Published private(set) var currentLight: Light = .green
+    @Published private(set) var cpuUsage: Double = 0
+    @Published private(set) var gpuUsage: Int = 0
+
+    /// Rolling 30-minute history of raw readings. Main thread only.
+    private(set) var samples: [LoadSample] = []
+    static let historyDuration: TimeInterval = 30 * 60
+
+    private var timer: DispatchSourceTimer?
+    private var idleStreak = 0
+    private var stable: Light = .green
+
+    /// Fixed poll interval; transitions never change it.
+    private static let pollInterval: TimeInterval = 1.0
+
+    private var prevCPU: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
+    private var gpuService: io_service_t = 0
+
+    // MARK: - Init
+
+    init(cpuThreshold: Double = 0.75,
+         gpuThreshold: Int = 75,
+         debounceCount: Int = 3) {
+        self.cpuThreshold = cpuThreshold
+        self.gpuThreshold = gpuThreshold
+        self.debounceCount = debounceCount
+    }
+
+    deinit { stop() }
+
+    // MARK: - Start / Stop
+
+    func start() {
+        gpuService = findGPU()
+        scheduleTimer()
+    }
+
+    func stop() {
+        timer?.cancel(); timer = nil
+        if gpuService != 0 { IOObjectRelease(gpuService); gpuService = 0 }
+    }
+
+    // MARK: - Timer
+
+    private func scheduleTimer() {
+        timer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        t.schedule(deadline: .now(), repeating: Self.pollInterval)
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    // MARK: - Tick
+
+    private func tick() {
+        let cpu = sampleCPU()
+        let gpu = sampleGPU()
+        let busy = (cpu >= cpuThreshold) || (gpu >= gpuThreshold)
+
+        let next: Light
+        switch stable {
+        case .green:
+            if busy { next = .red; idleStreak = 0 }
+            else    { next = .green }
+        case .red:
+            if busy { idleStreak = 0; next = .red }
+            else {
+                idleStreak += 1
+                if idleStreak >= debounceCount { next = .green; idleStreak = 0 }
+                else                            { next = .red }
+            }
+        }
+
+        stable = next
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.cpuUsage = cpu; self.gpuUsage = gpu; self.currentLight = next
+            self.record(cpu: cpu, gpu: gpu)
+            self.onUpdate?(next, cpu, gpu)
+        }
+    }
+
+    /// Appends one reading and drops anything older than `historyDuration`.
+    /// Called on the main queue, so `samples` can be read without locking.
+    private func record(cpu: Double, gpu: Int) {
+        let now = Date()
+        samples.append(LoadSample(time: now, cpu: cpu, gpu: gpu))
+        let cutoff = now.addingTimeInterval(-Self.historyDuration)
+        if let firstFresh = samples.firstIndex(where: { $0.time >= cutoff }), firstFresh > 0 {
+            samples.removeFirst(firstFresh)
+        }
+    }
+
+    // MARK: - CPU
+
+    private func sampleCPU() -> Double {
+        let count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        var size = count
+        var info = host_cpu_load_info()
+        let ok = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &size)
+            }
+        }
+        guard ok == KERN_SUCCESS else { return 0 }
+        let cur = (user: UInt64(info.cpu_ticks.0), system: UInt64(info.cpu_ticks.1),
+                   idle: UInt64(info.cpu_ticks.2), nice: UInt64(info.cpu_ticks.3))
+        defer { prevCPU = cur }
+        guard let p = prevCPU else { return 0 }
+        let du = cur.user - p.user, ds = cur.system - p.system
+        let di = cur.idle - p.idle, dn = cur.nice - p.nice
+        let total = du + ds + di + dn
+        return total > 0 ? Double(du + ds + dn) / Double(total) : 0
+    }
+
+    // MARK: - GPU
+
+    private func findGPU() -> io_service_t {
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) == KERN_SUCCESS else { return 0 }
+        defer { IOObjectRelease(it) }
+        var best: io_service_t = 0, bestPri = -1
+        var svc = IOIteratorNext(it)
+        while svc != 0 {
+            if let c = retainIfHasUtil(svc) {
+                let pri = isAGX(svc) ? 10 : 1
+                if pri > bestPri { if best != 0 { IOObjectRelease(best) }; best = c; bestPri = pri }
+                else { IOObjectRelease(c) }
+            }
+            IOObjectRelease(svc); svc = IOIteratorNext(it)
+        }
+        return best
+    }
+
+    private func retainIfHasUtil(_ svc: io_service_t) -> io_service_t? {
+        var p: Unmanaged<CFMutableDictionary>? = nil
+        guard IORegistryEntryCreateCFProperties(svc, &p, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let d = p?.takeRetainedValue() as? [String: Any],
+              let s = d["PerformanceStatistics"] as? [String: Any],
+              s["Device Utilization %"] is Int else { return nil }
+        IOObjectRetain(svc); return svc
+    }
+
+    private func isAGX(_ svc: io_service_t) -> Bool {
+        var p: Unmanaged<CFMutableDictionary>? = nil
+        guard IORegistryEntryCreateCFProperties(svc, &p, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let d = p?.takeRetainedValue() as? [String: Any],
+              let c = d["IOClass"] as? String else { return false }
+        return c.hasPrefix("AGX")
+    }
+
+    private func sampleGPU() -> Int {
+        guard gpuService != 0 else { return 0 }
+        var p: Unmanaged<CFMutableDictionary>? = nil
+        guard IORegistryEntryCreateCFProperties(gpuService, &p, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let d = p?.takeRetainedValue() as? [String: Any],
+              let s = d["PerformanceStatistics"] as? [String: Any],
+              let v = s["Device Utilization %"] as? Int else { return 0 }
+        return v
+    }
+}
