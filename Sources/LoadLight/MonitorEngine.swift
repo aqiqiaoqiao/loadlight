@@ -10,6 +10,16 @@ struct LoadSample {
     let netDown: Double    // bytes per second
 }
 
+/// Physical memory usage. `usedBytes` excludes reclaimable file cache.
+struct MemoryReading {
+    let usedBytes: UInt64
+    let totalBytes: UInt64
+
+    var fraction: Double {
+        totalBytes > 0 ? Double(usedBytes) / Double(totalBytes) : 0
+    }
+}
+
 /// Formats a byte rate for the tooltip, menu and chart axis.
 enum ByteRate {
     private static let units = ["B/s", "KB/s", "MB/s", "GB/s"]
@@ -39,13 +49,16 @@ final class MonitorEngine {
     enum Light { case green, red }
 
     /// Fires on every tick with current light + raw readings.
-    var onUpdate: ((Light, Double, Int, Double) -> Void)?
+    var onUpdate: ((Light, Double, Int, Double, MemoryReading) -> Void)?
 
     @Published private(set) var currentLight: Light = .green
     @Published private(set) var cpuUsage: Double = 0
     @Published private(set) var gpuUsage: Int = 0
     /// Latest download rate in bytes per second.
     @Published private(set) var downloadBytesPerSecond: Double = 0
+    /// Latest physical-memory reading.
+    @Published private(set) var memory = MemoryReading(usedBytes: 0,
+                                                       totalBytes: ProcessInfo.processInfo.physicalMemory)
 
     /// Rolling history of raw readings (5 minutes). Main thread only.
     private(set) var samples: [LoadSample] = []
@@ -105,6 +118,7 @@ final class MonitorEngine {
         let cpu = sampleCPU()
         let gpu = sampleGPU()
         let net = sampleDownloadRate()
+        let mem = sampleMemory()
         let busy = (cpu >= cpuThreshold) || (gpu >= gpuThreshold)
 
         let next: Light
@@ -126,8 +140,9 @@ final class MonitorEngine {
             guard let self else { return }
             self.cpuUsage = cpu; self.gpuUsage = gpu; self.currentLight = next
             self.downloadBytesPerSecond = net
+            self.memory = mem
             self.record(cpu: cpu, gpu: gpu, net: net)
-            self.onUpdate?(next, cpu, gpu, net)
+            self.onUpdate?(next, cpu, gpu, net, mem)
         }
     }
 
@@ -201,6 +216,37 @@ final class MonitorEngine {
         var buffer = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
         guard if_indextoname(UInt32(index), &buffer) != nil else { return nil }
         return String(cString: buffer)
+    }
+
+    // MARK: - Memory
+
+    /// Physical RAM in use, using Activity Monitor's definition:
+    /// (internal − purgeable) + wired + compressed pages. Inactive file cache
+    /// and free pages are reclaimable, so they are not counted.
+    private func sampleMemory() -> MemoryReading {
+        let total = ProcessInfo.processInfo.physicalMemory
+        var stats = vm_statistics64_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return MemoryReading(usedBytes: 0, totalBytes: total) }
+
+        var pageSize: vm_size_t = 0
+        guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS, pageSize > 0 else {
+            return MemoryReading(usedBytes: 0, totalBytes: total)
+        }
+
+        let anonymous = UInt64(stats.internal_page_count)
+        let purgeable = UInt64(stats.purgeable_count)
+        let appPages = anonymous > purgeable ? anonymous - purgeable : 0
+        let usedPages = appPages
+            + UInt64(stats.wire_count)
+            + UInt64(stats.compressor_page_count)
+        let used = min(usedPages * UInt64(pageSize), total)
+        return MemoryReading(usedBytes: used, totalBytes: total)
     }
 
     // MARK: - CPU

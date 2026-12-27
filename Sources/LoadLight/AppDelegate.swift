@@ -1,14 +1,18 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem!
     private var cpuItem: NSMenuItem!
     private var gpuItem: NSMenuItem!
+    private var memItem: NSMenuItem!
     private var netItem: NSMenuItem!
     private var stateItem: NSMenuItem!
 
     private let monitor = MonitorEngine(cpuThreshold: 0.75, gpuThreshold: 75, debounceCount: 3)
+
+    /// Cached idle icon. Red frames are rendered per breath phase.
+    private lazy var idleImage = LightRenderer.make(color: .green)
 
     // Breathing
     private var breathTimer: Timer?
@@ -30,9 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupBar()
-        monitor.onUpdate = { [weak self] light, cpu, gpu, net in
+        monitor.onUpdate = { [weak self] light, cpu, gpu, net, mem in
             DispatchQueue.main.async {
-                self?.update(light == .red, cpu: cpu, gpu: gpu, net: net)
+                self?.update(light == .red, cpu: cpu, gpu: gpu, net: net, memory: mem)
             }
         }
         monitor.start()
@@ -43,18 +47,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
-            btn.image = LightRenderer.make(color: .green)
+            btn.image = idleImage
             btn.imagePosition = .imageOnly
             btn.toolTip = "LoadLight — Idle"
         }
 
         let menu = NSMenu()
+        menu.delegate = self
         stateItem = NSMenuItem(title: "State: 🟢 Idle", action: nil, keyEquivalent: "")
         menu.addItem(stateItem)
         cpuItem = NSMenuItem(title: "CPU: --%", action: nil, keyEquivalent: "")
         menu.addItem(cpuItem)
         gpuItem = NSMenuItem(title: "GPU: --%", action: nil, keyEquivalent: "")
         menu.addItem(gpuItem)
+        memItem = NSMenuItem(title: "Memory: --", action: nil, keyEquivalent: "")
+        menu.addItem(memItem)
         netItem = NSMenuItem(title: "Net ↓: --", action: nil, keyEquivalent: "")
         menu.addItem(netItem)
         menu.addItem(.separator())
@@ -74,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - State
 
-    private func update(_ busy: Bool, cpu: Double, gpu: Int, net: Double) {
+    private func update(_ busy: Bool, cpu: Double, gpu: Int, net: Double, memory: MemoryReading) {
         if busy != isRed {
             isRed = busy
             if busy {
@@ -82,7 +89,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 startBreath()
             } else {
                 stopBreath()
-                statusItem.button?.image = LightRenderer.make(color: .green)
                 let wasRedLongEnough: Bool = {
                     guard let start = redSince else { return false }
                     return Date().timeIntervalSince(start) >= minRedDuration
@@ -90,6 +96,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 redSince = nil
                 if wasRedLongEnough { playGlass() }
             }
+        }
+
+        // Idle is re-applied on every tick instead of only on the red→green
+        // transition: the status item can keep displaying the last red frame
+        // (e.g. the pre-tracking snapshot restored after the menu closes), and
+        // a transition-only update would leave it stuck red forever.
+        if !busy {
+            setStatusImage(idleImage)
         }
 
         let pct = Int(cpu * 100)
@@ -100,7 +114,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stateItem?.title = busy ? "State: 🔴 Busy" : "State: 🟢 Idle"
         cpuItem?.title = "CPU: \(pct)%"
         gpuItem?.title = "GPU: \(gpu)%"
+        memItem?.title = memoryText(memory)
         netItem?.title = "Net ↓: \(speed)"
+    }
+
+    /// "Memory: 28.8 GB (45%)" — used bytes + share of physical RAM.
+    private func memoryText(_ memory: MemoryReading) -> String {
+        let gib = Double(memory.usedBytes) / 1_073_741_824
+        let pct = Int((memory.fraction * 100).rounded())
+        return "Memory: \(String(format: "%.1f", gib)) GB (\(pct)%)"
+    }
+
+    // MARK: - Status item image
+
+    /// Single entry point for changing the icon. Marks the button for display
+    /// even when the image object is unchanged, because the menu bar item can
+    /// retain a stale snapshot until it is explicitly invalidated.
+    private func setStatusImage(_ image: NSImage, force: Bool = false) {
+        guard let button = statusItem.button else { return }
+        if force || button.image !== image {
+            button.image = image
+        }
+        button.needsDisplay = true
+    }
+
+    /// Re-renders the icon for the current state. Used after the menu closes,
+    /// where AppKit may have restored the item's snapshot from before tracking.
+    private func refreshStatusImage() {
+        if isRed {
+            renderBreathFrame(force: true)
+        } else {
+            setStatusImage(LightRenderer.make(color: .green), force: true)
+        }
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuDidClose(_ menu: NSMenu) {
+        refreshStatusImage()
+        statusItem.button?.displayIfNeeded()
     }
 
     // MARK: - History
@@ -119,21 +171,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastPhase = -1
         breathTimer?.invalidate()
         breathTimer = Timer.scheduledTimer(withTimeInterval: 1/30, repeats: true) { [weak self] _ in
-            guard let self, self.isRed else { return }
-            let t = (CACurrentMediaTime() - self.breathStart).truncatingRemainder(dividingBy: self.cycle)
-            let phase: CGFloat
-            if t < self.fadeIn        { phase = CGFloat((1 - cos((t / self.fadeIn) * .pi)) / 2) }
-            else if t < self.fadeIn + self.hold { phase = 1 }
-            else {
-                let p = (t - self.fadeIn - self.hold) / self.fadeOut
-                phase = CGFloat((1 + cos(p * .pi)) / 2)
-            }
-            guard phase != self.lastPhase else { return }
-            self.lastPhase = phase
-            DispatchQueue.main.async {
-                self.statusItem.button?.image = LightRenderer.make(color: .red, breath: phase, breathing: true)
-            }
+            self?.renderBreathFrame()
         }
+        renderBreathFrame(force: true)
+    }
+
+    /// Draws one breathing frame. Always runs on the main thread (the timer is
+    /// scheduled on the main run loop), so the frame is applied synchronously
+    /// and can never land after the green icon from a later state change.
+    private func renderBreathFrame(force: Bool = false) {
+        guard isRed else { return }
+        let t = (CACurrentMediaTime() - breathStart).truncatingRemainder(dividingBy: cycle)
+        let phase: CGFloat
+        if t < fadeIn        { phase = CGFloat((1 - cos((t / fadeIn) * .pi)) / 2) }
+        else if t < fadeIn + hold { phase = 1 }
+        else {
+            let p = (t - fadeIn - hold) / fadeOut
+            phase = CGFloat((1 + cos(p * .pi)) / 2)
+        }
+        guard force || phase != lastPhase else { return }
+        lastPhase = phase
+        setStatusImage(LightRenderer.make(color: .red, breath: phase, breathing: true))
     }
 
     private func stopBreath() {
