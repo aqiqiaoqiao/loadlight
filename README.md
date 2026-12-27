@@ -2,6 +2,8 @@
 
 macOS 菜单栏 CPU/GPU 负载指示灯。闲置 🟢 绿灯，高负载 🔴 红灯呼吸。
 
+[English](README.en.md) | 中文
+
 ## 功能
 
 - 实时监控 CPU 和 GPU 使用率
