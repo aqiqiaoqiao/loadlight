@@ -65,3 +65,7 @@ open dist/LoadLight.app
 ## 退出
 
 点击菜单栏图标 → Quit，或 `pkill LoadLight`。
+
+## 许可证
+
+[MIT](LICENSE)
