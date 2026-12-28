@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var cpuItem: NSMenuItem!
     private var gpuItem: NSMenuItem!
     private var memItem: NSMenuItem!
+    private var memRow: MemoryMenuItemView!
     private var netItem: NSMenuItem!
     private var stateItem: NSMenuItem!
 
@@ -61,6 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         gpuItem = NSMenuItem(title: "GPU: --%", action: nil, keyEquivalent: "")
         menu.addItem(gpuItem)
         memItem = NSMenuItem(title: "Memory: --", action: nil, keyEquivalent: "")
+        memRow = MemoryMenuItemView()
+        memItem.view = memRow
         menu.addItem(memItem)
         netItem = NSMenuItem(title: "Net ↓: --", action: nil, keyEquivalent: "")
         menu.addItem(netItem)
@@ -114,15 +117,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stateItem?.title = busy ? "State: 🔴 Busy" : "State: 🟢 Idle"
         cpuItem?.title = "CPU: \(pct)%"
         gpuItem?.title = "GPU: \(gpu)%"
-        memItem?.title = memoryText(memory)
+        let memText = memoryText(memory)
+        memItem?.title = memText
+        memRow?.update(text: memText, shading: memoryPressureShading(memory.pressure))
         netItem?.title = "Net ↓: \(speed)"
     }
 
-    /// "Memory: 28.8 GB (45%)" — used bytes + share of physical RAM.
+    /// "Memory: 28.8 GB (45%)   Swap: 1.2 / 5.0 GB" — physical RAM usage
+    /// followed by swap usage.
     private func memoryText(_ memory: MemoryReading) -> String {
         let gib = Double(memory.usedBytes) / 1_073_741_824
         let pct = Int((memory.fraction * 100).rounded())
-        return "Memory: \(String(format: "%.1f", gib)) GB (\(pct)%)"
+        let swap = memory.swap.map {
+            "\(memorySize($0.usedBytes)) / \(memorySize($0.totalBytes))"
+        } ?? "--"
+        return "Memory: \(String(format: "%.1f", gib)) GB (\(pct)%)   Swap: \(swap)"
+    }
+
+    private func memorySize(_ bytes: UInt64) -> String {
+        let gib = Double(bytes) / 1_073_741_824
+        if gib >= 1 {
+            return String(format: "%.1f GB", gib)
+        }
+        return String(format: "%.0f MB", Double(bytes) / 1_048_576)
+    }
+
+    private func memoryPressureShading(_ pressure: MemoryPressure) -> NSColor? {
+        switch pressure {
+        case .warning:  return NSColor.systemYellow.withAlphaComponent(0.35)
+        case .critical: return NSColor.systemRed.withAlphaComponent(0.35)
+        case .normal:   return nil
+        }
     }
 
     // MARK: - Status item image

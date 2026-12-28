@@ -10,10 +10,45 @@ struct LoadSample {
     let netDown: Double    // bytes per second
 }
 
+/// macOS memory-pressure level, matching the three states shown in
+/// Activity Monitor. The kernel reports a bitmask: 1 normal, 2 warning,
+/// 4 critical.
+enum MemoryPressure {
+    case normal
+    case warning
+    case critical
+
+    init(kernelLevel: Int32) {
+        switch kernelLevel {
+        case 2, 3: self = .warning
+        case 4...: self = .critical
+        default:   self = .normal
+        }
+    }
+}
+
+/// Swap file usage reported by the kernel.
+struct SwapUsage {
+    let usedBytes: UInt64
+    let totalBytes: UInt64
+}
+
 /// Physical memory usage. `usedBytes` excludes reclaimable file cache.
 struct MemoryReading {
     let usedBytes: UInt64
     let totalBytes: UInt64
+    let swap: SwapUsage?
+    let pressure: MemoryPressure
+
+    init(usedBytes: UInt64,
+         totalBytes: UInt64,
+         swap: SwapUsage? = nil,
+         pressure: MemoryPressure = .normal) {
+        self.usedBytes = usedBytes
+        self.totalBytes = totalBytes
+        self.swap = swap
+        self.pressure = pressure
+    }
 
     var fraction: Double {
         totalBytes > 0 ? Double(usedBytes) / Double(totalBytes) : 0
@@ -225,6 +260,8 @@ final class MonitorEngine {
     /// and free pages are reclaimable, so they are not counted.
     private func sampleMemory() -> MemoryReading {
         let total = ProcessInfo.processInfo.physicalMemory
+        let swap = sampleSwapUsage()
+        let pressure = sampleMemoryPressure()
         var stats = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &stats) {
@@ -232,11 +269,15 @@ final class MonitorEngine {
                 host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
             }
         }
-        guard result == KERN_SUCCESS else { return MemoryReading(usedBytes: 0, totalBytes: total) }
+        guard result == KERN_SUCCESS else {
+            return MemoryReading(usedBytes: 0, totalBytes: total,
+                                 swap: swap, pressure: pressure)
+        }
 
         var pageSize: vm_size_t = 0
         guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS, pageSize > 0 else {
-            return MemoryReading(usedBytes: 0, totalBytes: total)
+            return MemoryReading(usedBytes: 0, totalBytes: total,
+                                 swap: swap, pressure: pressure)
         }
 
         let anonymous = UInt64(stats.internal_page_count)
@@ -246,7 +287,27 @@ final class MonitorEngine {
             + UInt64(stats.wire_count)
             + UInt64(stats.compressor_page_count)
         let used = min(usedPages * UInt64(pageSize), total)
-        return MemoryReading(usedBytes: used, totalBytes: total)
+        return MemoryReading(usedBytes: used, totalBytes: total,
+                             swap: swap, pressure: pressure)
+    }
+
+    /// Used/total swap reported by `vm.swapusage`.
+    private func sampleSwapUsage() -> SwapUsage? {
+        var swap = xsw_usage()
+        var size = MemoryLayout<xsw_usage>.size
+        guard sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 else { return nil }
+        return SwapUsage(usedBytes: UInt64(swap.xsu_used),
+                         totalBytes: UInt64(swap.xsu_total))
+    }
+
+    /// Kernel memory-pressure state, the same signal Activity Monitor uses
+    /// for the yellow/red sections of its Memory Pressure graph.
+    private func sampleMemoryPressure() -> MemoryPressure {
+        var level: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level",
+                           &level, &size, nil, 0) == 0 else { return .normal }
+        return MemoryPressure(kernelLevel: level)
     }
 
     // MARK: - CPU

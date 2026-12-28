@@ -8,7 +8,8 @@ A macOS menu bar indicator for CPU/GPU load. 🟢 Green when idle, 🔴 red brea
 
 - Real-time CPU and GPU usage monitoring
 - Real-time download-speed monitoring (tooltip, menu and History chart; download speed does not affect the light)
-- Real-time memory usage monitoring (the menu shows used capacity and percentage; memory does not affect the light)
+- Real-time memory usage, swap usage and memory-pressure monitoring (memory data does not affect the light)
+- When Activity Monitor's memory pressure is yellow or red, the Memory row is tinted with the corresponding color
 - CPU > 75% or GPU > 75% triggers the red breathing animation
 - Automatically returns to green when load drops (confirmed by 3 consecutive samples to avoid flicker)
 - Plays a sound once when the light drops back after staying red for ≥60 seconds
@@ -41,7 +42,7 @@ After launch, a green dot appears on the right side of the menu bar.
 
 - **Solid green**: system idle
 - **Breathing red**: CPU or GPU above 75%
-- **Click the icon**: opens a menu showing exact CPU/GPU/memory/download-speed readings and the current state
+- **Click the icon**: opens a menu showing exact CPU/GPU/memory (including swap)/download-speed readings and the current state; the Memory row is tinted yellow or red under elevated memory pressure
 - **History…**: opens the load-chart window — green for CPU, red for GPU, blue for download speed (with its own right-hand axis), covering the last 5 minutes horizontally; the dashed line marks the 75% threshold. The window is resizable and refreshes every second
 
 Hovering over the icon shows a tooltip with live CPU/GPU percentages and download speed (e.g. `Idle — CPU 12%  GPU 5%  ↓ 1.2 MB/s`). Menu readings refresh every second.
@@ -56,6 +57,8 @@ History data lives only in memory, accumulates from app launch, keeps at most 5 
 - CPU sampling: `host_statistics()` for kernel ticks
 - GPU sampling: IOKit `IOAccelerator` service, reading `Device Utilization %`
 - Memory sampling: `host_statistics64(HOST_VM_INFO64)`; used = App Memory + wired + compressed (`internal − purgeable` plus wired and compressor pages, matching Activity Monitor's "Memory Used"); inactive/speculative file cache is not counted
+- Swap sampling: `sysctl(vm.swapusage)` for used and total capacity
+- Memory pressure: `sysctl(kern.memorystatus_vm_pressure_level)`, the same kernel pressure signal Activity Monitor uses; Normal has no tint, Warning is yellow and Critical is red (it does not affect the menu-bar light)
 - Icon: 24×24 NSImage with radial gradient + ring glow; breathing animation at 30fps
 - Debounce: green → red responds immediately; red → green requires 3 consecutive samples (1 per second) to confirm
 - Thresholds: 75% for both CPU and GPU; the menu copy is generated from code constants, so it cannot drift from the docs
